@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""读取温升 CSV，并让 Microsoft Excel 按参考附表生成原生图表。"""
+"""读取温升测量文件，并让 Microsoft Excel 按参考附表生成原生图表。"""
 
 import csv
 import hashlib
@@ -15,12 +15,12 @@ import posixpath
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from functools import wraps
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import openpyxl
 from openpyxl.utils import column_index_from_string, get_column_letter
-from openpyxl.utils.datetime import from_excel, to_excel
+from openpyxl.utils.datetime import from_excel, to_excel, MAC_EPOCH, WINDOWS_EPOCH
 from powerz_title import write_titled_powerz
 
 
@@ -105,7 +105,7 @@ def _log_shared_csvs(config_dir, report_path, conditions, log):
     for path, condition in selected.items():
         projects = owners.get(digest(path)) if owners else None
         if projects:
-            log(f'数据核对：[{condition["name"]}] 的 CSV 与工程【{"、".join(sorted(projects))}】'
+            log(f'数据核对：[{condition["name"]}] 的测温文件与工程【{"、".join(sorted(projects))}】'
                 '的温度文件内容相同，请核对样机。')
 
 
@@ -223,29 +223,110 @@ def read_csv_rows(csv_path):
     raise ValueError(f'无法识别 CSV 文件编码：{csv_path}')
 
 
-def find_measurement_header(rows):
+def _xls_rows(sheet):
+    used = sheet.UsedRange
+    first, left = used.Row, used.Column
+    end = first + used.Rows.Count
+    right = left + used.Columns.Count - 1
+    for start in range(first, end, 512):
+        last = min(start + 511, end - 1)
+        values = sheet.Range(sheet.Cells(start, left), sheet.Cells(last, right)).Value2
+        if start == last and left == right:
+            values = ((values,),)
+        yield from values
+
+
+@contextmanager
+def _xls_workbook(path):
+    import pythoncom
+
+    pythoncom.CoInitialize()
+    app = book = None
+    try:
+        app = _create_spreadsheet_application(lambda _: None)
+        app.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+        app.EnableEvents = False
+        app.DisplayAlerts = False
+        app.AskToUpdateLinks = False
+        book = app.Workbooks.Open(os.path.abspath(path), 0, True)
+        yield book
+    finally:
+        if book is not None:
+            with suppress(Exception):
+                book.Close(False)
+        if app is not None:
+            with suppress(Exception):
+                app.Quit()
+        pythoncom.CoUninitialize()
+
+
+@contextmanager
+def _measurement_sheets(path):
+    suffix = Path(path).suffix.lower()
+    if suffix == '.csv':
+        yield [('', 0, None, iter(read_csv_rows(path)))]
+    elif suffix == '.xlsx':
+        book = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
+        try:
+            yield ((sheet.title, 0, book.epoch, sheet.values) for sheet in book.worksheets)
+        finally:
+            book.close()
+    elif suffix == '.xls':
+        with _xls_workbook(path) as book:
+            epoch = MAC_EPOCH if book.Date1904 else WINDOWS_EPOCH
+            yield ((sheet.Name, sheet.UsedRange.Row - 1, epoch, _xls_rows(sheet))
+                   for sheet in book.Worksheets)
+    else:
+        raise ValueError('仅支持 CSV、XLSX 和 XLS 测温文件')
+
+
+def _cell_text(value):
+    return '' if value is None else str(value).strip()
+
+
+def _find_header(rows):
     for row_idx, row in enumerate(rows):
-        channel_indices = {}
-        for col_idx, value in enumerate(row):
-            match = CHANNEL_HEADER_RE.match(value.strip())
+        header = [_cell_text(value) for value in row]
+        channels = {}
+        for col_idx, value in enumerate(header):
+            match = CHANNEL_HEADER_RE.match(value)
             if match:
-                channel_indices[match.group(1)] = col_idx
-        if not channel_indices:
-            continue
-        for col_idx, value in enumerate(row):
-            label = value.strip().lower()
-            if '扫描时间' in label or '时间' in label or 'time' in label:
-                return row_idx, col_idx, channel_indices
-    raise ValueError('未找到包含扫描时间和温度通道编号的测量数据表头')
+                channels[match.group(1)] = col_idx
+        if channels:
+            for col_idx, label in enumerate(header):
+                if '时间' in label or 'time' in label.lower():
+                    return row_idx, col_idx, channels, header
+    return None
+
+
+def find_measurement_header(rows):
+    found = _find_header(rows)
+    if found is None:
+        raise ValueError('未找到包含扫描时间和温度通道编号的测量数据表头')
+    return found[:3]
+
+
+@contextmanager
+def _measurement_table(path):
+    try:
+        with _measurement_sheets(path) as sheets:
+            for title, offset, epoch, rows in sheets:
+                found = _find_header(rows)
+                if found is not None:
+                    index, time_idx, channels, header = found
+                    yield title, offset + index, time_idx, channels, header, epoch, rows
+                    return
+            raise ValueError('未找到包含扫描时间和温度通道编号的测量数据表头')
+    except Exception as error:
+        raise ValueError(f'测温文件 {path}：{error}') from error
 
 
 def parse_csv_channels(csv_path):
     if not os.path.isfile(csv_path):
         return []
-    rows = read_csv_rows(csv_path)
-    header_idx, _, _ = find_measurement_header(rows)
-    return [value.strip() for value in rows[header_idx]
-            if CHANNEL_HEADER_RE.match(value.strip())]
+    with _measurement_table(csv_path) as table:
+        header = table[4]
+        return [value for value in header if CHANNEL_HEADER_RE.match(value)]
 
 
 def _excel_time(value):
@@ -273,13 +354,16 @@ def _prepare_condition(cond, channels_config):
     csv_path = cond.get('csv') or ''
     powerz_path = cond.get('powerz') or ''
     if not os.path.isfile(csv_path):
-        raise FileNotFoundError(f'工况 [{name}] 的 CSV 文件不存在：{csv_path}')
+        raise FileNotFoundError(f'工况 [{name}] 的测温文件不存在：{csv_path}')
     if powerz_path and not os.path.isfile(powerz_path):
         raise FileNotFoundError(f'工况 [{name}] 的 Power-Z 图片不存在：{powerz_path}')
 
-    csv_rows = read_csv_rows(csv_path)
-    header_idx, time_idx, channel_indices = find_measurement_header(csv_rows)
-    header = csv_rows[header_idx]
+    with _measurement_table(csv_path) as table:
+        return _prepare_table(cond, channels_config, name, powerz_path, table)
+
+
+def _prepare_table(cond, channels_config, name, powerz_path, table):
+    title, header_idx, time_idx, channel_indices, header, epoch, rows = table
     scan_idx = 1 if time_idx == 0 else 0
     selected_indices = []
     missing = []
@@ -296,12 +380,12 @@ def _prepare_condition(cond, channels_config):
 
     data = []
     maxima = [None] * len(channels_config)
-    for row in csv_rows[header_idx + 1:]:
-        if time_idx >= len(row) or not row[time_idx].strip():
+    for row in rows:
+        if time_idx >= len(row) or not _cell_text(row[time_idx]):
             continue
         readings = []
         for idx in selected_indices:
-            match = TEMPERATURE_RE.search(row[idx]) if idx < len(row) else None
+            match = TEMPERATURE_RE.search(_cell_text(row[idx])) if idx < len(row) else None
             value = float(match.group()) if match else None
             readings.append(value if value is not None and math.isfinite(value) else None)
         if not any(value is not None for value in readings):
@@ -309,8 +393,11 @@ def _prepare_condition(cond, channels_config):
         for index, value in enumerate(readings):
             if value is not None:
                 maxima[index] = value if maxima[index] is None else max(maxima[index], value)
-        scan = _scan_number(row[scan_idx]) if scan_idx < len(row) else None
-        data.append((_excel_time(row[time_idx]), scan, *readings))
+        scan = _scan_number(_cell_text(row[scan_idx])) if scan_idx < len(row) else None
+        stamp = row[time_idx]
+        if epoch and isinstance(stamp, (float, int)):
+            stamp = from_excel(stamp, epoch)
+        data.append((_excel_time(_cell_text(stamp)), scan, *readings))
     if not data or any(value is None for value in maxima):
         missing_data = [channels_config[i]['hardware_name'] for i, value in enumerate(maxima)
                         if value is None]
@@ -320,6 +407,7 @@ def _prepare_condition(cond, channels_config):
         'id': _record_id(cond, 'condition'),
         'name': name,
         'powerz': powerz_path,
+        'source_sheet': title,
         'header_row': header_idx + 1,
         'headers': (header[time_idx].strip(),
                     header[scan_idx].strip() if scan_idx < len(header) else '扫描编号',
@@ -574,28 +662,79 @@ def _compact_condition_columns(summary, state):
     for source, target in moves.items():
         if source == target:
             continue
-        old = summary.Range(summary.Cells(4, source), summary.Cells(bottom, source))
-        new = summary.Range(summary.Cells(4, target), summary.Cells(bottom, target))
+        old_header = summary.Cells(4, source)
+        new_header = summary.Cells(4, target)
+        old = summary.Range(old_header, summary.Cells(bottom, source))
+        new = summary.Range(new_header, summary.Cells(bottom, target))
+        new_header.ClearHyperlinks()
         old.Copy(new)
         if bottom == 28:
             # Development summary formulas point to fixed measurement columns
             # on other sheets. Copy shifts those references along with the cell.
             new.Formula = old.Formula
+        old_header.ClearHyperlinks()
         old.ClearContents()
     for record in state['conditions'].values():
         record['column'] = moves[int(record['column'])]
+
+
+def _reorder_condition_columns(summary, state, registry):
+    """Permute only the report columns bound to this project's conditions."""
+    mappings = state['conditions']
+    keys = [_record_id(item, 'condition') for item in registry]
+    records = [mappings[key] for key in keys if key in mappings]
+    columns = sorted(int(record['column']) for record in records)
+    moves = [(record, target) for record, target in zip(records, columns)
+             if int(record['column']) != target]
+    if not moves:
+        return
+
+    bottom = 28 if summary.Cells(28, 1).Value in ('功率阶段', '采集及功率阶段') else 27
+
+    def column_data(col):
+        return summary.Range(summary.Cells(4, col), summary.Cells(bottom, col))
+
+    # Read the whole permutation before overwriting any source. Formula preserves
+    # literal values and peak references without shifting them as Copy would.
+    data = [column_data(int(record['column'])).Formula for record, _ in moves]
+    for (record, target), values in zip(moves, data):
+        summary.Cells(4, target).ClearHyperlinks()
+        column_data(target).Formula = values
+        record['column'] = target
+
+
+def _refresh_condition_links(excel, workbook, summary, state):
+    """Link each generated condition title to its actual detail tab."""
+    sheets = {sheet.Name for sheet in workbook.Worksheets}
+    links = []
+    for record in state['conditions'].values():
+        name = record['sheet']
+        header = summary.Cells(4, int(record['column']))
+        if name in sheets and header.Value:
+            links.append((header, "'" + name.replace("'", "''") + "'!A1"))
+    if not links:
+        return
+
+    # Adding a hyperlink applies the built-in Hyperlink style in Excel and WPS.
+    # Back up the title formats in unused columns on the hidden state sheet.
+    headers = summary.Range('D4:O4')
+    formats = workbook.Worksheets.Item(STATE_SHEET).Range('D4:O4')
+    headers.Copy()
+    formats.PasteSpecial(EXCEL_PASTE_FORMATS)
+    for header, target in links:
+        header.ClearHyperlinks()
+        summary.Hyperlinks.Add(header, '', target)
+    formats.Copy()
+    headers.PasteSpecial(EXCEL_PASTE_FORMATS)
+    excel.CutCopyMode = False
+    formats.ClearFormats()
 
 
 def _order_condition_sheets(workbook, summary, state):
     sheets = {s.Name.casefold(): s for s in workbook.Worksheets}
     previous = summary
 
-    def order(record):
-        match = re.search(r'放电|充电', record['name']) if summary.Name == '温升测试' else None
-        group = {'充电': 0, '放电': 1}.get(match.group() if match else '', 2)
-        return group, int(record['column'])
-
-    for record in sorted(state['conditions'].values(), key=order):
+    for record in sorted(state['conditions'].values(), key=lambda r: int(r['column'])):
         sheet = sheets.get(record['sheet'].casefold())
         if sheet is not None:
             if sheet.Index != previous.Index + 1:
@@ -682,7 +821,7 @@ def delete_condition_result(project_excel, condition, project_config, config_pat
 
 @_exclusive_report_operation
 def delete_condition_results(project_excel, conditions, project_config, config_path,
-                             log_callback=None):
+                             log_callback=None, *, peak_types=()):
     """Remove selected results and persist the report and config together."""
     log = log_callback or (lambda message: None)
     report_path = os.path.abspath(project_excel)
@@ -737,6 +876,7 @@ def delete_condition_results(project_excel, conditions, project_config, config_p
                 book.Worksheets.Item(sheet_name).Delete()
                 col = int(record['column'])
                 bottom = 28 if summary.Cells(28, 1).Value in ('功率阶段', '采集及功率阶段') else 27
+                summary.Cells(4, col).ClearHyperlinks()
                 summary.Range(summary.Cells(4, col), summary.Cells(bottom, col)).ClearContents()
                 state['conditions'].pop(key, None)
                 changed = True
@@ -745,10 +885,11 @@ def delete_condition_results(project_excel, conditions, project_config, config_p
                 _compact_condition_columns(summary, state)
                 if summary.Name == '温升测试':
                     from dev_report import format_temperature_cells
-                    format_temperature_cells(summary, project_config.get('channels', []))
+                    format_temperature_cells(summary, project_config.get('channels', []), peak_types)
                 excel.CutCopyMode = False
                 _order_condition_sheets(book, summary, state)
                 _save_report_state(book, state)
+                _refresh_condition_links(excel, book, summary, state)
                 summary.Activate()
                 book.Save()
             book.Close(False)
@@ -960,6 +1101,23 @@ def _create_spreadsheet_application(log_callback):
                        + '；'.join(failures))
 
 
+def _set_time_label_spacing(axis, sample_count):
+    import pywintypes
+    from winerror import DISP_E_EXCEPTION, E_INVALIDARG
+
+    spacing = min(31999, max(1, math.ceil(sample_count / 7)))
+    try:
+        axis.TickLabelSpacing = spacing
+    except pywintypes.com_error as error:
+        # WPS may report E_INVALIDARG inside a dispatch exception.
+        code = error.hresult
+        if code == DISP_E_EXCEPTION and error.excepinfo:
+            code = error.excepinfo[5]
+        if spacing <= 255 or code != E_INVALIDARG:
+            raise
+        axis.TickLabelSpacing = 255
+
+
 def _insert_native_line_chart(sheet, cond, count, last_letter, last_row,
                               environment, log_callback, first_row=4):
     """新接口失败时改用传统原生图表接口，数据引用保持一致。"""
@@ -1014,7 +1172,7 @@ def _insert_native_line_chart(sheet, cond, count, last_letter, last_row,
     # A date axis groups all scans on the same day at midnight in Excel/WPS.
     axis = chart.Axes(1)
     axis.CategoryType = 2  # xlCategoryScale: one category per sample
-    axis.TickLabelSpacing = max(1, math.ceil((last_row - first_row + 1) / 7))
+    _set_time_label_spacing(axis, last_row - first_row + 1)
     dates = sorted({from_excel(row[0]).date() for row in cond['data']
                     if isinstance(row[0], (int, float)) and row[0] >= 1})
     title = cond['name']
@@ -1148,12 +1306,15 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
                               project_config=None):
     if not os.path.isfile(project_excel):
         raise FileNotFoundError(f'工程 Excel 文件不存在：{project_excel}')
-    if not condition_configs or not channels_config:
-        raise ValueError('至少需要一个工况和一个测温通道')
-    channel_ids = [re.search(r'\d+', channel['hardware_name']).group()
-                   for channel in channels_config]
-    if len(channel_ids) != len(set(channel_ids)):
-        raise ValueError('测温通道编号重复，请检查通道列表')
+    if condition_configs:
+        if not channels_config:
+            raise ValueError('生成工况至少需要一个测温通道')
+        channel_ids = [re.search(r'\d+', channel['hardware_name']).group()
+                       for channel in channels_config]
+        if len(channel_ids) != len(set(channel_ids)):
+            raise ValueError('测温通道编号重复，请检查通道列表')
+    elif not fixed_images:
+        raise ValueError('请勾选公共图片或配有测温文件的工况')
     selected_images = [dict(image) if isinstance(image, dict) else {'path': image}
                        for image in fixed_images]
     for image in selected_images:
@@ -1173,14 +1334,18 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
     for cond in condition_configs:
         item = _prepare_condition(cond, channels_config)
         prepared.append(item)
-        log_callback(f'[{item["name"]}] CSV 第 {item["header_row"] + 1} 行开始，'
+        source = Path(cond['csv']).name
+        if item['source_sheet']:
+            source += f'（工作表 {item["source_sheet"]}）'
+        log_callback(f'[{item["name"]}] {source} 第 {item["header_row"] + 1} 行开始，'
                      f'{len(item["data"])} 行数据，{len(channels_config)} 个通道已匹配')
-    _log_shared_csvs(project_config.get('source_config_dir'), project_excel, condition_configs, log_callback)
+    if prepared:
+        _log_shared_csvs(project_config.get('source_config_dir'), project_excel, condition_configs, log_callback)
 
-    resource_dir = getattr(sys, '_MEIPASS', os.path.dirname(__file__))
-    reference_path = os.path.join(resource_dir, 'assets', REFERENCE_NAME)
-    if not os.path.isfile(reference_path):
-        raise FileNotFoundError(f'缺少附表格式参考文件：{reference_path}')
+        resource_dir = getattr(sys, '_MEIPASS', os.path.dirname(__file__))
+        reference_path = os.path.join(resource_dir, 'assets', REFERENCE_NAME)
+        if not os.path.isfile(reference_path):
+            raise FileNotFoundError(f'缺少附表格式参考文件：{reference_path}')
 
     report_path = os.path.abspath(project_excel)
     temp_fd, work_path = tempfile.mkstemp(prefix='~thermal_', suffix='.xlsx',
@@ -1190,8 +1355,7 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
     try:
         shutil.copy2(report_path, work_path)
         original_hash = _report_digest(work_path)
-        may_strip_links = _clean_external_links(work_path, log_callback)
-        legacy_hashes = _legacy_picture_hashes(work_path)
+        may_strip_links = bool(prepared) and _clean_external_links(work_path, log_callback)
 
         import pythoncom
         import win32com.client
@@ -1209,29 +1373,33 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
             output_book = excel.Workbooks.Open(work_path, 0, False)
             if output_book.ReadOnly:
                 raise PermissionError(f'工程 Excel 正在被占用：{report_path}')
-            reference_book = excel.Workbooks.Open(os.path.abspath(reference_path), 0, True)
-            reference_sheet = reference_book.Worksheets.Item(1)
             summary = _get_summary_sheet(output_book)
             state = _load_report_state(output_book)
-            _validate_condition_positions(state)
-            _release_empty_condition_reservations(output_book, summary, state)
-            _reconcile_detail_sheets(output_book, summary, state)
-            _compact_condition_columns(summary, state)
-            excel.CutCopyMode = False
-            _assign_conditions(output_book, summary, state, registry,
-                               {item['id'] for item in prepared})
-            # Legacy workbooks may have summary columns but no hidden registry.
-            bound = {k: r for k, r in state['conditions'].items()
-                     if summary.Cells(4, int(r['column'])).Value}
-            _reconcile_detail_sheets(output_book, summary, {'conditions': bound})
-            _validate_condition_positions(state)
-            _rename_generated_conditions(output_book, prepared, state)
-            _write_summary(summary, prepared, channels_config, state)
-            simplified_report = project_config.get('simplified_report', project_config.get('development', False))
-            if simplified_report:
-                from dev_report import configure_summary, format_detail
-                positions = configure_summary(summary, channels_config)
-                phase_settings = {_record_id(c, 'condition'): c.get('phases', {}) for c in registry}
+            simplified_report = False
+            # 单独插图时不加载附表模板，也不调整旧工况的列、公式或附表。
+            if prepared:
+                reference_book = excel.Workbooks.Open(os.path.abspath(reference_path), 0, True)
+                reference_sheet = reference_book.Worksheets.Item(1)
+                _validate_condition_positions(state)
+                _release_empty_condition_reservations(output_book, summary, state)
+                _reconcile_detail_sheets(output_book, summary, state)
+                _compact_condition_columns(summary, state)
+                excel.CutCopyMode = False
+                _assign_conditions(output_book, summary, state, registry,
+                                   {item['id'] for item in prepared})
+                # Legacy workbooks may have summary columns but no hidden registry.
+                bound = {k: r for k, r in state['conditions'].items()
+                         if summary.Cells(4, int(r['column'])).Value}
+                _reconcile_detail_sheets(output_book, summary, {'conditions': bound})
+                _validate_condition_positions(state)
+                _rename_generated_conditions(output_book, prepared, state)
+                _reorder_condition_columns(summary, state, registry)
+                _write_summary(summary, prepared, channels_config, state)
+                simplified_report = project_config.get('simplified_report', project_config.get('development', False))
+                if simplified_report:
+                    from dev_report import configure_summary, format_detail
+                    positions = configure_summary(summary, channels_config, project_config.get('peak_types', ()))
+                    phase_settings = {_record_id(c, 'condition'): c.get('phases', {}) for c in registry}
             legacy_hashes, expected_hashes = _excel_legacy_image_hashes(
                 output_book, summary, state, image_registry, work_path)
             _write_summary_images(summary, state, selected_images, image_registry,
@@ -1254,15 +1422,19 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
                              f'扫描时间 A{first_row}:A{last_row}，温度 C{first_row}:'
                              f'{get_column_letter(len(channels_config) + 2)}{last_row}')
                 progress_callback(int((index + 1) / len(prepared) * 100))
-            _apply_shared_temperature_scale(output_book, summary, state)
-            _order_condition_sheets(output_book, summary, state)
+            if prepared:
+                _apply_shared_temperature_scale(output_book, summary, state)
+                _order_condition_sheets(output_book, summary, state)
             _save_report_state(output_book, state)
+            if prepared:
+                _refresh_condition_links(excel, output_book, summary, state)
             summary.Activate()
             output_book.Save()
             output_book.Close(False)
             output_book = None
-            reference_book.Close(False)
-            reference_book = None
+            if reference_book is not None:
+                reference_book.Close(False)
+                reference_book = None
         finally:
             if output_book is not None:
                 with suppress(Exception):
@@ -1287,7 +1459,11 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
             raise PermissionError(
                 f'无法替换报告文件，请先关闭 Excel/WPS 中的 {os.path.basename(report_path)}'
             ) from error
-        log_callback('报告已由 Excel 原生图表流程生成完毕')
+        if prepared:
+            log_callback('报告已由 Excel 原生图表流程生成完毕')
+        else:
+            progress_callback(100)
+            log_callback(f'已更新总表公共图片 {len(selected_images)} 张。')
     finally:
         if photo_cache is not None:
             photo_cache.cleanup()

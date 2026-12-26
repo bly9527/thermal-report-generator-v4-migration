@@ -7,18 +7,21 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from thermal_processor import (
-    _condition_result_to_delete, _compact_condition_columns,
+    _condition_result_to_delete, _compact_condition_columns, _reorder_condition_columns,
     _commit_condition_deletion, _load_report_state, _validate_condition_positions,
     _reconcile_detail_sheets, _log_shared_csvs,
 )
 
 
 class Summary:
-    def __init__(self, values):
+    def __init__(self, values, hyperlinks=()):
         self.values = dict(values)
+        self.hyperlinks = dict(hyperlinks)
 
     def Cells(self, row, column):
-        return SimpleNamespace(Value=self.values.get((row, column)), row=row, column=column)
+        coordinate = (row, column)
+        return SimpleNamespace(Value=self.values.get(coordinate), row=row, column=column,
+                               ClearHyperlinks=lambda: self.hyperlinks.pop(coordinate, None))
 
     def Range(self, start, end):
         summary = self
@@ -33,6 +36,9 @@ class Summary:
                     if isinstance(value, str) and value.startswith('='):
                         value = '#reference shifted by Copy'
                     summary.values[p] = value
+                for source, destination in zip(self.coordinates, target.coordinates):
+                    if source in summary.hyperlinks:
+                        summary.hyperlinks[destination] = summary.hyperlinks[source]
 
             @property
             def Formula(self):
@@ -50,6 +56,25 @@ class Summary:
 
 
 class DeletionTests(unittest.TestCase):
+    def test_condition_order_uses_ids_and_preserves_unmanaged_columns(self):
+        summary = Summary({(28, 1): '功率阶段', (4, 5): '手工', (5, 5): 30, (5, 16): 48,
+                           (30, 4): 'photo'}, {(4, 5): 'manual!A1', (4, 4): 'a!A1'})
+        records = {}
+        for key, col in zip('abc', (4, 6, 7)):
+            records[key] = {'column': col, 'sheet': key, 'name': '同名'}
+            summary.values.update({(4, col): '同名', (5, col): f'={key}!$C$2', (28, col): key})
+        registry = [{'id': k} for k in ('c', 'pending', 'a', 'b')]
+        for _ in range(2):
+            _reorder_condition_columns(summary, {'conditions': records}, registry)
+            for key, col in zip('cab', (4, 6, 7)):
+                self.assertEqual(records[key]['column'], col)
+                self.assertEqual(summary.Cells(5, col).Value, f'={key}!$C$2')
+                self.assertEqual(summary.Cells(28, col).Value, key)
+            self.assertEqual(summary.hyperlinks, {(4, 5): 'manual!A1'})
+            self.assertEqual(summary.Cells(5, 5).Value, 30)
+            self.assertEqual(summary.Cells(5, 16).Value, 48)
+            self.assertEqual(summary.Cells(30, 4).Value, 'photo')
+
     def test_shared_measurements_detect_copies_but_not_same_size_different_csv(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -106,12 +131,14 @@ class DeletionTests(unittest.TestCase):
     def test_compaction_preserves_unmanaged_results_and_protected_areas(self):
         summary = Summary({(4, 4): 'A', (5, 4): 20, (4, 6): 'B', (5, 6): 30,
                            (4, 9): 'manual', (5, 9): 40,
-                           (5, 16): 'spec', (5, 17): 'pass', (30, 4): 'photo'})
+                           (5, 16): 'spec', (5, 17): 'pass', (30, 4): 'photo'},
+                          {(4, 6): 'B!A1', (4, 9): 'manual!A1'})
         state = {'conditions': {'a': {'column': 4}, 'b': {'column': 6}}}
         _compact_condition_columns(summary, state)
         self.assertEqual([summary.Cells(4, c).Value for c in (4, 5, 6)], ['A', 'B', 'manual'])
         self.assertEqual([summary.Cells(5, c).Value for c in (4, 5, 6)], [20, 30, 40])
         self.assertIsNone(summary.Cells(4, 9).Value)
+        self.assertEqual(summary.hyperlinks, {(4, 5): 'B!A1', (4, 6): 'manual!A1'})
         self.assertEqual(state['conditions']['b']['column'], 5)
         self.assertEqual(summary.Cells(5, 16).Value, 'spec')
         self.assertEqual(summary.Cells(5, 17).Value, 'pass')

@@ -34,6 +34,50 @@ class ChannelEditingTests(unittest.TestCase):
         QTest.qWait(50)
         self.addCleanup(self.window.close)
 
+    def test_generate_only_checked_public_photo(self):
+        window = self.window
+        window.current_project_excel = str(self.config_path.with_suffix('.xlsx'))
+        Path(window.current_project_excel).touch()
+        window.set_condition_rows([{'name': '原工况', 'enabled': False, 'csv': '旧.csv',
+                                    'status': '已插入'}, {'name': '未配置', 'enabled': True}])
+        window.apply_channel_config([])
+        window.insert_fixed_img_row('旧图.png', False)
+        window.insert_fixed_img_row('测点.png', True, '已插入', 'photo')
+        conditions = window.collect_conditions()
+        with patch.object(gui, 'WorkerThread') as worker, patch.object(gui, 'QMessageBox') as box, \
+                patch.object(window, 'open_current_excel'):
+            window.btn_run.click()
+            box.warning.assert_not_called()
+            box.question.assert_not_called()
+            worker.return_value.start.assert_called_once()
+            self.assertEqual(worker.call_args.args[1:4],
+                             ([], [{'id': 'photo', 'path': '测点.png'}], []))
+            worker.return_value.isRunning.return_value = False
+            window.on_process_finished()
+            window.on_project_changed()
+            saved = window.collect_project_config()
+            self.assertEqual(saved['conditions'], conditions)
+            self.assertEqual([(i['enabled'], i['status']) for i in saved['fixed_images']],
+                             [(False, '待插入'), (False, '已插入')])
+            window.btn_run.click()
+            self.assertIn('公共图片', box.warning.call_args.args[-1])
+            worker.assert_called_once()
+
+    def test_mixed_measurement_picker_and_reopen(self):
+        paths = ['原始.csv', '充电.xlsx', '放电.xls']
+        self.window.set_condition_rows([{'id': str(i), 'name': path}
+                                        for i, path in enumerate(paths)])
+        table = self.window.table_conds
+        self.assertEqual(table.horizontalHeaderItem(3).text(), '测温文件')
+        for row, path in enumerate(paths):
+            with patch.object(gui.QFileDialog, 'getOpenFileName', return_value=(path, '')) as pick:
+                table.cellWidget(row, 3).findChild(QPushButton).click()
+                self.assertIn('*.csv *.xlsx *.xls', pick.call_args.args[-1])
+        self.window.save_project_config()
+        self.window.set_condition_rows([])
+        self.window.on_project_changed()
+        self.assertEqual([c['csv'] for c in self.window.collect_conditions()], paths)
+
     def click_and_type(self, table, row, column, text):
         item = table.item(row, column)
         table.scrollToItem(item)
@@ -107,6 +151,55 @@ class ChannelEditingTests(unittest.TestCase):
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.component_limits, {'外壳': '52'})
         self.assertEqual(reopened.collect_channel_config(), saved)
+
+    def test_peak_choices_follow_library_across_projects_and_restarts(self):
+        window = self.window
+        path = Path(window.type_library_path)
+        path.write_text(json.dumps({'外壳': '48', '电芯': '60'}), encoding='utf-8')
+
+        def edit(parent, toggle, action='保存'):
+            observed = []
+
+            def fill_dialog():
+                dialog = self.app.activeModalWidget()
+                table = dialog.findChild(gui.QTableWidget)
+                for row in range(table.rowCount()):
+                    box = table.cellWidget(row, 2).findChild(gui.QCheckBox)
+                    observed.append(box.isChecked())
+                    if row in toggle:
+                        QTest.mouseClick(box, Qt.LeftButton)
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == action).click()
+
+            gui.QTimer.singleShot(0, fill_dialog)
+            parent.manage_component_types()
+            return observed
+
+        self.assertEqual(edit(window, [0, 1]), [False, False])
+        self.assertEqual(window.peak_types, {'外壳', '电芯'})
+        self.assertEqual(edit(window, [0], '取消'), [True, True])
+        self.assertEqual(edit(window, [1]), [True, True])
+        self.assertEqual(window.peak_types, {'外壳'})
+        self.assertNotIn('peak_types', window.save_project_config())
+        report = self.config_path.with_suffix('.xlsx')
+        report.touch()
+        (self.config_path.parent / 'second.json').write_text(json.dumps({
+            'project_excel': str(report),
+            'channels': [{'hardware_name': '101 (℃)', 'enabled': True, 'custom_name': '灯显',
+                          'component_type': '外壳', 'limit': '48'}],
+            'conditions': [{'name': '充电', 'id': 'c1', 'enabled': True, 'csv': '测温.csv'}],
+        }), encoding='utf-8')
+        reopened = gui.ThermalApp(data_dir=self.directory.name)
+        self.addCleanup(reopened.close)
+        reopened.cbo_projects.setCurrentText('second')
+        self.assertEqual(reopened.component_limits, {'外壳': '48', '电芯': '60'})
+        self.assertEqual(reopened.peak_types, {'外壳'})
+        with patch.object(gui, 'WorkerThread') as worker:
+            worker.return_value.isRunning.return_value = False
+            reopened.run_generation()
+            self.assertEqual(worker.call_args.args[4]['peak_types'], ['外壳'])
+        self.assertEqual(edit(window, [0]), [True, False])
+        self.assertEqual(window.read_component_library(), ({'外壳': '48', '电芯': '60'}, set()))
+        self.assertEqual(reopened.report_peak_types(), [])
 
     def test_development_db_picker_saves_binding_and_keeps_it_after_bad_input(self):
         root = Path(self.directory.name)
@@ -253,6 +346,54 @@ class ChannelEditingTests(unittest.TestCase):
         self.assertTrue(checkbox.isChecked())
         QTest.mouseClick(checkbox, Qt.LeftButton)
         self.assertFalse(checkbox.isChecked())
+
+    def test_move_condition_keeps_pending_edits_bindings_and_actions(self):
+        w = self.window
+        table = w.table_conds
+        self.assertFalse(w.btn_cond_up.isEnabled())
+        self.assertFalse(w.btn_cond_down.isEnabled())
+        table.selectRow(0)
+        self.assertFalse(w.btn_cond_down.isEnabled())
+        w.add_cond_row('原工况', 'test.csv', 'test.png', False, '已插入', 'second',
+                       {'db_path': 'test.db', 'events': [{'label': '降档'}]})
+        self.assertTrue(w.btn_cond_down.isEnabled())
+        table.cellWidget(1, 3).findChild(QLineEdit).setText('new.csv')
+        before = w.collect_conditions()
+        QTest.mouseClick(w.btn_cond_down, Qt.LeftButton)
+        self.assertEqual(w.collect_conditions(), before[::-1])
+        self.assertEqual(w.selected_condition_rows(), [1])
+        self.assertFalse(w.btn_cond_down.isEnabled())
+        self.assertEqual(table.cellWidget(0, 5).findChild(QLineEdit).text(), 'test.db')
+        with patch.object(w, 'delete_conditions') as delete:
+            table.cellWidget(0, 6).click()
+            delete.assert_called_once_with(['second'])
+        self.click_and_type(table, 0, 2, '移动后改名')
+        before[1]['name'] = '移动后改名'
+        w.save_project_config()
+        w.on_project_changed()
+        self.assertEqual(w.collect_conditions(), before[::-1])
+        self.assertFalse(w.btn_cond_up.isEnabled())
+        self.assertFalse(w.btn_cond_down.isEnabled())
+
+    def test_move_multiple_condition_groups_repeatedly(self):
+        w = self.window
+        table = w.table_conds
+        for i in range(1, 6):
+            w.add_cond_row(str(i))
+        for row in (2, 3, 5):
+            table.selectionModel().select(table.model().index(row, 1),
+                                          QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        self.assertFalse(w.btn_cond_down.isEnabled())
+        w.btn_cond_up.click()
+        w.btn_cond_up.click()
+        self.assertEqual(w.selected_condition_rows(), [0, 1, 3])
+        self.assertFalse(w.btn_cond_up.isEnabled())
+        self.assertEqual([c['name'] for c in w.collect_conditions()],
+                         ['2', '3', '原工况', '5', '1', '4'])
+        w.btn_cond_down.click()
+        self.assertEqual(w.selected_condition_rows(), [1, 2, 4])
+        self.assertEqual([c['name'] for c in w.collect_conditions()],
+                         ['原工况', '2', '3', '1', '5', '4'])
 
     def test_multi_selection_confirmation_can_be_cancelled(self):
         self.window.add_cond_row('第二工况')

@@ -61,37 +61,19 @@ def color_verdicts(cells, address):
         rule.SetFirstPriority()
 
 
-def format_temperature_cells(summary, channels=()):
+def format_temperature_cells(summary, channels=(), peak_types=()):
     # Excel interprets relative CF references using the current selection.
     summary.Parent.Activate()
     summary.Activate()
     summary.Range('D5').Select()
     pale = 0xCCF2FF
-    types = {ch['hardware_name']: ch.get('component_type', '') for ch in channels}
-    shell_rows = []
-    for row, (hardware, name) in enumerate(summary.Range('B5:C27').Value, 5):
+    types = {ch['hardware_name']: ch.get('component_type') for ch in channels if ch.get('enabled', True)}
+    groups = {}
+    for row, (hardware,) in enumerate(summary.Range('B5:B27').Value, 5):
         band = summary.Range(f'A{row}:Q{row}')
-        component = types.get(hardware, '')
-        labels = f'{name or ""} {component}'
-        if name and not re.search(r'NTC|环境', labels, re.I):
-            surface = '壳' in labels
-            legacy_surface = False
-            # Keep a legacy probe's classification across refreshes, tied to
-            # its name so reassigning the channel does not mark the new probe.
-            quoted_name = str(name).replace('"', '""')
-            identity = f'$C${row}="{quoted_name}"'
-            if not surface and not component:
-                # Some legacy reports explicitly classified probes such as 灯显.
-                expressions = [str(rule.Formula1) for rule in summary.Cells(row, 4).FormatConditions
-                               if rule.Type == 2]
-                legacy_surface = any('"ThermalShell"' in f
-                              or ('"ThermalLegacySurface"' in f and identity in f)
-                              or re.fullmatch(r'=AND\(ISNUMBER\((D\d+)\),\1>\$P\d+\)', f, re.I)
-                              for f in expressions)
-                surface = legacy_surface or (hardware not in types and any(
-                    '"ThermalSurfacePeak"' in f and identity in f for f in expressions))
-            if surface:
-                shell_rows.append((row, identity, legacy_surface))
+        component = types.get(hardware)
+        if component and component in peak_types:
+            groups.setdefault(component, []).append(row)
         if band.Interior.Color == pale:
             band.Interior.ColorIndex = -4142
         elif summary.Cells(row, 3).Interior.Color == pale:
@@ -114,18 +96,21 @@ def format_temperature_cells(summary, channels=()):
                                 ('"ThermalShell"', '"ThermalOverLimit"', '"ThermalSurfacePeak"'))):
             rule.Delete()
 
-    peaks = ','.join(f'D${row}' for row, _, _ in shell_rows)
-    for row, identity, legacy_surface in shell_rows:
-        cell, limit = f'D{row}', f'$P{row}'
-        summary.Range(cell).Select()
-        legacy_tag = 'N("ThermalLegacySurface")=0,' if legacy_surface else ''
-        formula = (f'=AND(N("ThermalSurfacePeak")=0,{legacy_tag}{identity},ISNUMBER({cell}),ISNUMBER({limit}),'
-                   f'{cell}<={limit}-1,{cell}=MAX({peaks}))')
-        data = summary.Range(f'D{row}:O{row}')
-        peak_rule = data.FormatConditions.Add(2, 1, formula)
-        peak_rule.Interior.Color = 0x84C774
-        peak_rule.SetFirstPriority()
-        peak_rule.StopIfTrue = True
+    for rows in groups.values():
+        # One bit per summary row keeps the formula short even for 23 scattered
+        # probes. Count higher readings and earlier ties, including over-limit peaks.
+        mask = ''.join('1' if r in rows else '0' for r in range(5, 28))
+        for row in rows:
+            cell, limit = f'D{row}', f'$P{row}'
+            summary.Range(cell).Select()
+            formula = (f'=AND(N("ThermalSurfacePeak")=0,ISNUMBER({cell}),ISNUMBER({limit}),{cell}<={limit},'
+                       f'SUMPRODUCT((MID("{mask}",ROW($5:$27)-4,1)="1")*ISNUMBER($P$5:$P$27)*'
+                       f'ISNUMBER(D$5:D$27)*((D$5:D$27>{cell})+(D$5:D$27={cell})*(ROW($5:$27)<{row})))=0)')
+            data = summary.Range(f'D{row}:O{row}')
+            peak_rule = data.FormatConditions.Add(2, 1, formula)
+            peak_rule.Interior.Color = 0x84C774
+            peak_rule.SetFirstPriority()
+            peak_rule.StopIfTrue = True
 
     summary.Range('D5').Select()
     formula = '=AND(N("ThermalOverLimit")=0,ISNUMBER(D5),ISNUMBER($P5),D5>$P5)'
@@ -135,7 +120,7 @@ def format_temperature_cells(summary, channels=()):
     rule.StopIfTrue = True
 
 
-def configure_summary(summary, channels):
+def configure_summary(summary, channels, peak_types=()):
     summary.Name = '温升测试'
     summary.Range('A28:C28').Merge()
     summary.Range('A28').Value = '功率阶段'
@@ -167,7 +152,7 @@ def configure_summary(summary, channels):
                                    'IF(COUNTIF(Q5:Q27,"PASS"),"PASS","待测"))')
     color_verdicts(summary.Range('Q5:Q27'), 'Q5')
     color_verdicts(summary.Range('J1'), 'J1')
-    format_temperature_cells(summary, channels)
+    format_temperature_cells(summary, channels, peak_types)
     return dict(positions)
 
 

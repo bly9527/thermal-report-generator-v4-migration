@@ -8,7 +8,6 @@ import subprocess
 import shutil
 import tempfile
 import uuid
-from datetime import date, timedelta
 from contextlib import suppress
 import PyQt5
 from PyQt5.QtWidgets import (
@@ -16,15 +15,16 @@ from PyQt5.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QComboBox, QFileDialog,
     QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox,
     QProgressBar, QTextEdit, QGroupBox, QMessageBox, QSplitter,
-    QInputDialog, QListWidget, QListWidgetItem, QDialog
+    QInputDialog, QListWidget, QListWidgetItem, QDialog, QSizePolicy, QSpinBox
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QLibraryInfo, QTimer, QLockFile
-from PyQt5.QtGui import QFont
+from PyQt5.QtCore import Qt, QEvent, QThread, pyqtSignal, QLibraryInfo, QTimer, QLockFile, QItemSelectionModel
 
 from thermal_processor import process_bulk_thermal_data, delete_condition_results
-from thermal_license import Activation
 
 APP_VERSION = '4.1.1'
+MIN_UI_FONT_SIZE = 12
+DEFAULT_UI_FONT_SIZE = 13
+MAX_UI_FONT_SIZE = 18
 
 def configure_qt_plugins():
     # Some Qt5 Windows wheels lose non-ASCII characters in their built-in path.
@@ -59,36 +59,132 @@ def write_json_atomic(path, value):
 
 QSS_STYLE = """
 QWidget {
-    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
-    font-size: 13px;
-    color: #2c3e50;
-    background-color: #f8f9fa;
+    font-family: "Segoe UI", "Microsoft YaHei";
+    font-size: @body-size@px;
+    color: #223548;
 }
+QWidget#workspace, QDialog { background-color: #f5f6f7; }
+QWidget#projectBar {
+    background-color: #ffffff;
+    border: 1px solid #d5dce3;
+    border-radius: 8px;
+}
+QLabel#projectLabel { font-size: @title-size@px; font-weight: bold; }
 QGroupBox {
     font-weight: bold;
-    font-size: 14px;
-    border: 1px solid #dcdfe6;
+    font-size: @title-size@px;
+    border: 1px solid #d5dce3;
     border-radius: 8px;
-    margin-top: 10px;
-    padding-top: 15px;
+    margin-top: @group-margin@px;
+    padding-top: 8px;
     background-color: #ffffff;
 }
-QGroupBox::title { color: #409eff; }
-QPushButton {
-    background-color: #409eff;
-    color: white;
-    border: none;
-    border-radius: 4px;
-    padding: 6px 15px;
-    font-weight: bold;
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 5px;
+    background-color: #f5f6f7;
 }
-QPushButton:hover { background-color: #66b1ff; }
-QPushButton#btn_danger { background-color: #f56c6c; }
-QPushButton#btn_success { background-color: #67c23a; }
-QLineEdit { border: 1px solid #dcdfe6; border-radius: 4px; padding: 5px; }
-QTableWidget, QListWidget { border: 1px solid #e4e7ed; background-color: white; }
-QHeaderView::section { background-color: #f5f7fa; font-weight: bold; padding: 5px; }
+QPushButton {
+    background-color: #ffffff;
+    color: #0040b0;
+    border: 1px solid #aebdcb;
+    border-radius: 8px;
+    padding: 5px 9px;
+    min-height: 18px;
+}
+QPushButton:hover { background-color: #ebf8ff; border-color: #0057d2; }
+QPushButton:pressed { background-color: #d8edff; }
+QPushButton#btn_primary {
+    background-color: #0057d2;
+    border-color: #0057d2;
+    color: white;
+    font-weight: bold;
+    padding: 6px 18px;
+}
+QPushButton#btn_primary:hover, QPushButton#btn_primary:pressed {
+    background-color: #0040b0;
+}
+QPushButton#btn_danger { color: #a3212b; border-color: #dcbcc0; }
+QPushButton#btn_danger:hover { background-color: #fff0f1; border-color: #a3212b; }
+QPushButton#cell_button, QTableWidget QPushButton#btn_danger {
+    padding: 1px 5px;
+    border-radius: 4px;
+}
+QPushButton#cell_button {
+    min-width: @cell-width@px;
+    max-width: @cell-width@px;
+}
+QPushButton:focus, QPushButton#btn_primary:focus, QPushButton#btn_danger:focus {
+    border: 2px solid #022879;
+}
+QPushButton:disabled, QPushButton#btn_primary:disabled, QPushButton#btn_danger:disabled {
+    background-color: #eaecee;
+    border-color: #d5dce3;
+    color: #566879;
+}
+QLineEdit, QComboBox, QSpinBox, QTextEdit {
+    background-color: #ffffff;
+    border: 1px solid #aebdcb;
+    border-radius: 4px;
+    padding: 3px 5px;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTextEdit:focus { border-color: #0057d2; }
+QLineEdit:read-only, QTextEdit:read-only { background-color: #f5f6f7; }
+QTableWidget, QListWidget {
+    border: 1px solid #d5dce3;
+    background-color: white;
+    alternate-background-color: #f5f6f7;
+    gridline-color: #e3e8ed;
+    selection-background-color: #d8edff;
+    selection-color: #223548;
+}
+QTableWidget::item { padding: 0 4px; }
+QTableWidget::item:focus { border: 1px solid #0057d2; }
+QTableWidget QScrollBar:horizontal { height: 12px; background: #eaecee; }
+QTableWidget QScrollBar:vertical { width: 12px; background: #eaecee; }
+QTableWidget QScrollBar::handle {
+    background: #7b8c9c;
+    border: 2px solid #eaecee;
+    border-radius: 5px;
+    min-width: 24px;
+    min-height: 24px;
+}
+QTableWidget QScrollBar::add-line, QTableWidget QScrollBar::sub-line {
+    width: 0;
+    height: 0;
+}
+QTableWidget QScrollBar::add-page, QTableWidget QScrollBar::sub-page { background: transparent; }
+QHeaderView::section, QTableCornerButton::section {
+    background-color: #eaecee;
+    border: 0;
+    border-right: 1px solid #d5dce3;
+    border-bottom: 1px solid #d5dce3;
+    font-weight: bold;
+    padding: 5px 6px;
+}
+QSplitter::handle { background-color: #eaecee; border-radius: 4px; }
+QSplitter::handle:hover { background-color: #6bc0ff; }
+QProgressBar {
+    background-color: #eaecee;
+    border: 1px solid #d5dce3;
+    border-radius: 6px;
+    text-align: center;
+    color: #223548;
+}
+QProgressBar::chunk {
+    background-color: #6bc0ff;
+    border-radius: 5px;
+}
 """
+
+def ui_stylesheet(size):
+    growth = max(0, size - DEFAULT_UI_FONT_SIZE)
+    return (QSS_STYLE.replace('@body-size@', str(size))
+            .replace('@title-size@', str(size + 2))
+            .replace('@group-margin@', str(12 + growth))
+            .replace('@cell-width@', str(14 + growth)))
+
 
 class WorkerThread(QThread):
     progress_updated = pyqtSignal(int)
@@ -131,17 +227,18 @@ class DeleteConditionThread(QThread):
     succeeded = pyqtSignal()
     failed = pyqtSignal(str)
 
-    def __init__(self, report, conditions, config, config_path):
+    def __init__(self, report, conditions, config, config_path, peak_types=()):
         super().__init__()
         self.report = report
         self.conditions = conditions
         self.config = config
         self.config_path = config_path
+        self.peak_types = peak_types
 
     def run(self):
         try:
             delete_condition_results(self.report, self.conditions, self.config,
-                                     self.config_path, self.log_updated.emit)
+                                     self.config_path, self.log_updated.emit, peak_types=self.peak_types)
             self.succeeded.emit()
         except Exception as error:
             self.failed.emit(str(error).strip() or '删除失败，请检查报告文件后重试。')
@@ -166,13 +263,52 @@ class ImportPowerZThread(QThread):
             self.succeeded.emit(settings, analysis['samples'], len(analysis['events']))
 
 
+class ConditionTable(QTableWidget):
+    def __init__(self, headers):
+        super().__init__(0, len(headers))
+        self.setHorizontalHeaderLabels(headers)
+        self.fit_timer = QTimer(self)
+        self.fit_timer.setSingleShot(True)
+        self.fit_timer.timeout.connect(self.fit_columns)
+        self.viewport().installEventFilter(self)
+
+        header = self.horizontalHeader()
+        header.setMinimumSectionSize(48)
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        for column in (0, 1, 6):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        header.sectionResized.connect(self.on_section_resized)
+
+    def on_section_resized(self, column, _old_width, _new_width):
+        if column in (0, 1, 6):
+            self.fit_timer.start()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Resize and watched is self.viewport():
+            self.fit_timer.start()
+        return super().eventFilter(watched, event)
+
+    def fit_columns(self):
+        # Keep file controls usable in narrow windows. Share any extra width
+        # between the name and file columns as the viewport grows.
+        growth = max(0, self.font().pixelSize() - DEFAULT_UI_FONT_SIZE)
+        minimum_widths = (126 + 2 * growth, 116, 140, 138 + 4 * growth)
+        fixed_width = sum(self.columnWidth(column) for column in (0, 1, 6))
+        extra = max(0, self.viewport().width() - fixed_width - sum(minimum_widths))
+        extra_name = extra // 5
+        extra_csv = 3 * extra // 10
+        extra_screenshot = 3 * extra // 10
+        extra_db = extra - extra_name - extra_csv - extra_screenshot
+        for column, (minimum, share) in enumerate(zip(
+            minimum_widths, (extra_name, extra_csv, extra_screenshot, extra_db)
+        ), start=2):
+            self.setColumnWidth(column, minimum + share)
+
+
 class ThermalApp(QMainWindow):
     def __init__(self, development=False, data_dir=None):
         super().__init__()
         self.setWindowTitle(f"温升报告自动生成系统 v{APP_VERSION} - Excel原生折线图")
-        self.resize(1300, 900)
-        self.setStyleSheet(QSS_STYLE)
-
         self.development = development
         self.base_dir = get_base_dir()
         resource_dir = getattr(sys, '_MEIPASS', self.base_dir)
@@ -186,92 +322,118 @@ class ThermalApp(QMainWindow):
         self.assets_dir = os.path.join(self.base_dir, "assets")
         os.makedirs(self.assets_dir, exist_ok=True)
         self.base_template = os.path.join(resource_dir, "assets", "底层模板.xlsx")
+        self.ui_settings_path = os.path.join(self.base_dir, 'ui_settings.json')
+        self.ui_font_size = self.read_ui_font_size()
+        self.setStyleSheet(ui_stylesheet(self.ui_font_size))
 
         self.current_project_excel = ""
         self.pending_image_deletions = []
         self.deleted_image_records = []
         self.type_library_path = os.path.join(self.base_dir, 'component_limits.json')
         self.component_limits = {}
+        self.peak_types = set()
         try:
-            self.component_limits = self.read_component_limits()
+            self.component_limits, self.peak_types = self.read_component_library()
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, '元器件类型库读取失败', str(error))
         self.init_ui()
+        self.apply_ui_font_size(self.ui_font_size)
+        available = self.screen().availableGeometry()
+        self.resize(min(1480, available.width() - 24), min(860, available.height() - 56))
         self.load_project_list()
 
     def init_ui(self):
         central_widget = QWidget()
+        central_widget.setObjectName("workspace")
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(12, 12, 12, 12)
+        main_layout.setSpacing(8)
 
         # 1. 工程管理
-        group_proj = QGroupBox("📌 工程管理")
+        group_proj = QWidget()
+        group_proj.setObjectName("projectBar")
         lyt_proj = QHBoxLayout(group_proj)
+        lyt_proj.setContentsMargins(14, 9, 14, 9)
         self.cbo_projects = QComboBox()
-        self.cbo_projects.setMinimumWidth(250)
+        self.cbo_projects.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cbo_projects.setMinimumContentsLength(12)
+        self.cbo_projects.setPlaceholderText("请选择或新建工程")
         self.cbo_projects.currentIndexChanged.connect(self.on_project_changed)
-        lyt_proj.addWidget(QLabel("当前工程存档:"))
-        lyt_proj.addWidget(self.cbo_projects)
+        self.cbo_projects.currentTextChanged.connect(self.cbo_projects.setToolTip)
+        project_label = QLabel("当前工程")
+        project_label.setObjectName("projectLabel")
+        project_label.setBuddy(self.cbo_projects)
+        lyt_proj.addWidget(project_label)
+        lyt_proj.addWidget(self.cbo_projects, 1)
 
-        btn_new_proj = QPushButton("➕ 新建工程")
+        btn_new_proj = QPushButton("新建工程")
         btn_new_proj.clicked.connect(self.create_new_project)
         lyt_proj.addWidget(btn_new_proj)
 
-        btn_del_proj = QPushButton("✖ 删除工程")
-        btn_del_proj.setStyleSheet("background-color: #ff4d4f; color: white;")
+        btn_del_proj = QPushButton("删除工程")
+        btn_del_proj.setObjectName("btn_danger")
         btn_del_proj.clicked.connect(self.delete_project)
-        lyt_proj.addWidget(btn_del_proj)
 
-        btn_save_proj = QPushButton("💾 保存当前配置")
+        btn_save_proj = QPushButton("保存当前配置")
         btn_save_proj.clicked.connect(self.save_project_config)
         lyt_proj.addWidget(btn_save_proj)
 
-        btn_open_excel = QPushButton("📂 打开结果Excel")
+        btn_open_excel = QPushButton("打开报告")
         btn_open_excel.clicked.connect(self.open_current_excel)
         lyt_proj.addWidget(btn_open_excel)
-        lyt_proj.addStretch()
+        lyt_proj.addWidget(btn_del_proj)
+        settings_button = QPushButton("设置")
+        settings_button.clicked.connect(self.show_ui_settings)
+        lyt_proj.addWidget(settings_button)
         main_layout.addWidget(group_proj)
 
         splitter = QSplitter(Qt.Horizontal)
-        main_layout.addWidget(splitter)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(8)
+        main_layout.addWidget(splitter, 1)
 
         # 左侧：固定 60 通道
         left_widget = QWidget()
         lyt_left = QVBoxLayout(left_widget)
         lyt_left.setContentsMargins(0, 0, 0, 0)
-        group_channels = QGroupBox("⚙️ 固定硬件通道 (打勾并命名)")
+        group_channels = QGroupBox("通道配置")
         lyt_ch = QVBoxLayout(group_channels)
+        lyt_ch.setContentsMargins(10, 8, 10, 10)
 
         # 通道工具栏（新增一键清空）
         lyt_ch_tools = QHBoxLayout()
-        btn_save_channels = QPushButton("保存通道配置")
+        btn_save_channels = QPushButton("保存预设")
+        btn_save_channels.setToolTip("保存当前通道配置为预设")
         btn_save_channels.clicked.connect(self.save_channel_preset)
         lyt_ch_tools.addWidget(btn_save_channels)
-        btn_apply_channels = QPushButton("套用通道配置")
+        btn_apply_channels = QPushButton("套用预设")
+        btn_apply_channels.setToolTip("套用已保存的通道配置")
         btn_apply_channels.clicked.connect(self.apply_channel_preset)
         lyt_ch_tools.addWidget(btn_apply_channels)
-        btn_clear_channels = QPushButton("🗑️ 一键清空通道")
+        btn_clear_channels = QPushButton("清空通道")
         btn_clear_channels.setObjectName("btn_danger")
         btn_clear_channels.clicked.connect(self.clear_channels)
         lyt_ch_tools.addWidget(btn_clear_channels)
         lyt_ch_tools.addStretch()
         lyt_ch.addLayout(lyt_ch_tools)
 
-        btn_types = QPushButton("管理元器件类型")
+        btn_types = QPushButton("元器件类型")
+        btn_types.setToolTip("设置元器件类型、温度上限和最高温标绿")
         btn_types.clicked.connect(self.manage_component_types)
         lyt_ch_tools.insertWidget(0, btn_types)
         self.table_channels = QTableWidget(60, 4)
+        self.table_channels.setMinimumHeight(126)
         # Qt 5 on Windows can recurse in IME handling when typing directly
         # into a selected cell in a table containing setCellWidget widgets.
         # Create the real editor on selection, before the first IME keystroke.
         self.table_channels.setEditTriggers(QTableWidget.AllEditTriggers)
-        self.table_channels.setHorizontalHeaderLabels(["启用/硬件名", "测点名称", "上限 (℃)", "元器件类型"])
-        self.table_channels.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table_channels.setHorizontalHeaderLabels(["启用 / 通道", "测点名称", "上限 (℃)", "元器件类型"])
+        self.table_channels.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
         self.table_channels.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table_channels.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table_channels.horizontalHeader().setSectionResizeMode(2, QHeaderView.Interactive)
         self.table_channels.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
         self.table_channels.horizontalHeader().moveSection(3, 2)
-        self.table_channels.setColumnWidth(3, 145)
         lyt_ch.addWidget(self.table_channels)
 
         # 初始化固定的 60 个通道
@@ -301,17 +463,19 @@ class ThermalApp(QMainWindow):
         right_widget = QWidget()
         lyt_right = QVBoxLayout(right_widget)
         lyt_right.setContentsMargins(0, 0, 0, 0)
+        lyt_right.setSpacing(6)
 
         # 固定图片区 —— 带勾选框与插入状态
-        group_fixed_imgs = QGroupBox("🖼️ 公共固定图片 (点温线实物图)")
+        group_fixed_imgs = QGroupBox("公共图片")
         lyt_fimg = QVBoxLayout(group_fixed_imgs)
+        lyt_fimg.setContentsMargins(10, 8, 10, 10)
         lyt_fimg_tools = QHBoxLayout()
-        btn_add_fimg = QPushButton("➕ 添加固定图片")
+        btn_add_fimg = QPushButton("添加图片")
         btn_add_fimg.clicked.connect(self.add_fixed_image)
         btn_del_fimg = QPushButton("删除选中行")
         btn_del_fimg.setObjectName("btn_danger")
         btn_del_fimg.clicked.connect(self.del_fixed_image)
-        btn_clear_fimg = QPushButton("🗑️ 一键清空图片")
+        btn_clear_fimg = QPushButton("清空图片")
         btn_clear_fimg.setObjectName("btn_danger")
         btn_clear_fimg.clicked.connect(self.clear_fixed_images)
         lyt_fimg_tools.addWidget(btn_add_fimg)
@@ -326,17 +490,24 @@ class ThermalApp(QMainWindow):
         self.table_fixed_imgs.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.table_fixed_imgs.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table_fixed_imgs.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table_fixed_imgs.setMaximumHeight(130)
+        self.table_fixed_imgs.setMinimumHeight(65)
         lyt_fimg.addWidget(self.table_fixed_imgs)
         lyt_right.addWidget(group_fixed_imgs)
 
         # 工况管理 —— 带启用勾选与插入状态
-        group_conditions = QGroupBox("📊 独立工况管理 (一键建表用)")
+        group_conditions = QGroupBox("工况管理")
         lyt_cond = QVBoxLayout(group_conditions)
+        lyt_cond.setContentsMargins(10, 8, 10, 10)
         lyt_cond_tools = QHBoxLayout()
-        btn_add_cond = QPushButton("➕ 添加工况")
+        btn_add_cond = QPushButton("添加工况")
         btn_add_cond.clicked.connect(self.add_condition)
         lyt_cond_tools.addWidget(btn_add_cond)
+        self.btn_cond_up = QPushButton("上移")
+        self.btn_cond_down = QPushButton("下移")
+        for button, step in ((self.btn_cond_up, -1), (self.btn_cond_down, 1)):
+            button.setToolTip(f"选中工况行后{button.text()}一行，按 Ctrl 或 Shift 可多选。下次生成报告时同步顺序。")
+            button.clicked.connect(lambda _, delta=step: self.move_selected_conditions(delta))
+            lyt_cond_tools.addWidget(button)
         btn_delete_selected = QPushButton("删除选中工况")
         btn_delete_selected.setObjectName("btn_danger")
         btn_delete_selected.setToolTip("按 Ctrl 或 Shift 选择多行，再点击删除")
@@ -348,46 +519,143 @@ class ThermalApp(QMainWindow):
         lyt_cond_tools.addStretch()
         lyt_cond.addLayout(lyt_cond_tools)
 
-        condition_headers = ["启用", "状态", "工况名(表头)", "CSV 路径", "Power-Z 截图", "Power-Z DB", "操作"]
-        self.table_conds = QTableWidget(0, len(condition_headers))
+        condition_headers = ["启用", "状态", "工况名称", "测温文件", "Power-Z 截图", "Power-Z DB", "操作"]
+        self.table_conds = ConditionTable(condition_headers)
+        self.table_conds.setMinimumHeight(126)
         self.table_conds.setEditTriggers(QTableWidget.AllEditTriggers)
         self.table_conds.setSelectionBehavior(QTableWidget.SelectRows)
         self.table_conds.setSelectionMode(QTableWidget.ExtendedSelection)
-        self.table_conds.setHorizontalHeaderLabels(condition_headers)
-        self.table_conds.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.table_conds.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.table_conds.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.table_conds.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        self.table_conds.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
-        self.table_conds.horizontalHeader().setSectionResizeMode(5, QHeaderView.Interactive)
-        self.table_conds.setColumnWidth(5, 145)
-        self.table_conds.horizontalHeader().setSectionResizeMode(len(condition_headers) - 1, QHeaderView.ResizeToContents)
+        self.table_conds.itemSelectionChanged.connect(self.update_condition_move_buttons)
+        self.table_conds.model().rowsInserted.connect(self.update_condition_move_buttons)
+        self.table_conds.model().rowsRemoved.connect(self.update_condition_move_buttons)
+        self.update_condition_move_buttons()
         lyt_cond.addWidget(self.table_conds)
-        lyt_right.addWidget(group_conditions)
+        lyt_right.insertWidget(0, group_conditions, 1)
 
         splitter.addWidget(right_widget)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
 
         # 底部
-        group_run = QGroupBox("🚀 一键全自动生成")
+        group_run = QGroupBox("运行日志")
         lyt_run = QVBoxLayout(group_run)
+        lyt_run.setContentsMargins(10, 8, 10, 10)
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
-        self.txt_log.setMaximumHeight(80)
         lyt_run.addWidget(self.txt_log)
 
         lyt_run_tools = QHBoxLayout()
         self.progress_bar = QProgressBar()
+        self.progress_bar.setAccessibleName("报告生成进度")
+        self.progress_bar.setValue(0)
         lyt_run_tools.addWidget(self.progress_bar)
 
-        self.btn_run = QPushButton("⚡ 开始一键画表并填充数据")
-        self.btn_run.setObjectName("btn_success")
-        self.btn_run.setMinimumHeight(40)
+        self.btn_run = QPushButton("生成报告")
+        self.btn_run.setObjectName("btn_primary")
+        self.btn_run.setMinimumHeight(34)
         self.btn_run.clicked.connect(self.run_generation)
         lyt_run_tools.addWidget(self.btn_run)
         lyt_run.addLayout(lyt_run_tools)
 
         main_layout.addWidget(group_run)
-        splitter.setSizes([545, 705])
+        channel_width = 452 + 12 * max(0, self.ui_font_size - DEFAULT_UI_FONT_SIZE)
+        splitter.setSizes([channel_width, 1220 - channel_width])
+
+    def read_ui_font_size(self):
+        try:
+            with open(self.ui_settings_path, encoding='utf-8') as stream:
+                settings = json.load(stream)
+        except (OSError, ValueError):
+            return DEFAULT_UI_FONT_SIZE
+        size = settings.get('font_size_px') if isinstance(settings, dict) else None
+        if type(size) is int and MIN_UI_FONT_SIZE <= size <= MAX_UI_FONT_SIZE:
+            return size
+        return DEFAULT_UI_FONT_SIZE
+
+    def show_ui_settings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('设置')
+        layout = QVBoxLayout(dialog)
+        options = QHBoxLayout()
+        label = QLabel('界面字号')
+        options.addWidget(label)
+        size = QSpinBox()
+        size.setRange(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE)
+        size.setSuffix(' px')
+        size.setValue(self.ui_font_size)
+        label.setBuddy(size)
+        options.addWidget(size, 1)
+        layout.addLayout(options)
+
+        preview = QLabel('预览　通道配置 / 生成报告')
+        preview.setMinimumHeight(40)
+        layout.addWidget(preview)
+
+        def update_preview(value):
+            preview.setStyleSheet(f'font-size: {value}px;')
+
+        size.valueChanged.connect(update_preview)
+        update_preview(size.value())
+
+        buttons = QHBoxLayout()
+        reset = QPushButton('恢复默认')
+        reset.clicked.connect(lambda: size.setValue(DEFAULT_UI_FONT_SIZE))
+        buttons.addWidget(reset)
+        buttons.addStretch()
+        cancel = QPushButton('取消')
+        cancel.clicked.connect(dialog.reject)
+        buttons.addWidget(cancel)
+        save = QPushButton('保存')
+        save.setObjectName('btn_primary')
+        save.setDefault(True)
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
+
+        def save_settings():
+            value = size.value()
+            try:
+                write_json_atomic(self.ui_settings_path, {'font_size_px': value})
+            except OSError as error:
+                QMessageBox.warning(dialog, '设置保存失败', str(error))
+                return
+            dialog.accept()
+            if value != self.ui_font_size:
+                self.apply_ui_font_size(value)
+
+        save.clicked.connect(save_settings)
+        dialog.exec_()
+
+    def apply_ui_font_size(self, size):
+        window_size = self.size()
+        self.ui_font_size = size
+        growth = max(0, size - DEFAULT_UI_FONT_SIZE)
+        stylesheet = ui_stylesheet(size)
+        if stylesheet != self.styleSheet():
+            self.setStyleSheet(stylesheet)
+        for table in (self.table_channels, self.table_conds, self.table_fixed_imgs):
+            self.style_table(table)
+
+        channels = self.table_channels
+        channels.horizontalHeader().setMinimumSectionSize(74 + 3 * growth)
+        channels.setColumnWidth(0, 104 + 4 * growth)
+        channels.setColumnWidth(2, 82 + 4 * growth)
+        channels.setColumnWidth(3, 120 + 6 * growth)
+
+        self.table_fixed_imgs.setMaximumHeight(95 - 2 * growth)
+        self.txt_log.setFixedHeight(58 - 2 * growth)
+        self.progress_bar.setFixedHeight(18 + 2 * growth)
+        if self.isVisible():
+            self.centralWidget().layout().activate()
+            self.resize(window_size)
+        self.table_conds.fit_columns()
+
+    def style_table(self, table):
+        growth = max(0, self.ui_font_size - DEFAULT_UI_FONT_SIZE)
+        table.setAlternatingRowColors(True)
+        table.horizontalHeader().setFixedHeight(30 + 2 * growth)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(32 + 2 * growth)
+        table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
 
     def log(self, msg):
         self.txt_log.append(msg)
@@ -399,7 +667,10 @@ class ThermalApp(QMainWindow):
         import glob
         for f in glob.glob(os.path.join(self.cfg_dir, "*.json")):
             self.cbo_projects.addItem(os.path.basename(f).replace(".json", ""))
+        if self.cbo_projects.count() > 0:
+            self.cbo_projects.setCurrentIndex(0)
         self.cbo_projects.blockSignals(False)
+        self.cbo_projects.setToolTip(self.cbo_projects.currentText())
         if self.cbo_projects.count() > 0:
             self.on_project_changed()
 
@@ -500,8 +771,11 @@ class ThermalApp(QMainWindow):
                 conds_list.append({"name": k, "csv": v.get("csv", ""), "powerz": v.get("powerz", ""), "enabled": True, "status": "待生成"})
             conds = conds_list
 
+        self.set_condition_rows(conds)
+
+    def set_condition_rows(self, conditions):
         self.table_conds.setRowCount(0)
-        for c in conds:
+        for c in conditions:
             self.add_cond_row(
                 c.get("name", ""),
                 c.get("csv", ""),
@@ -511,17 +785,34 @@ class ThermalApp(QMainWindow):
                 c.get('id'), c.get('phases')
             )
 
-    def read_component_limits(self):
+    def read_component_library(self):
         try:
             with open(self.type_library_path, encoding='utf-8') as stream:
-                limits = json.load(stream)
+                library = json.load(stream)
         except FileNotFoundError:
-            return {}
-        if not isinstance(limits, dict):
+            return {}, set()
+        if not isinstance(library, dict):
             raise ValueError('元器件类型库格式错误。')
-        for name, limit in limits.items():
+        limits, peak_types = {}, set()
+        for name, entry in library.items():
+            # Existing libraries store just the limit string for each type.
+            limit = entry
+            if isinstance(entry, dict):
+                limit = entry.get('limit')
+                if entry.get('highlight_peak') is True:
+                    peak_types.add(name)
             self.validate_component_limit(name, limit)
-        return limits
+            limits[name] = limit
+        return limits, peak_types
+
+    def report_peak_types(self):
+        # Another window may have saved type choices since this project opened.
+        try:
+            _, self.peak_types = self.read_component_library()
+        except (OSError, ValueError) as error:
+            self.log(f'无法读取类型库，本次不标绿，超限仍标红。{error}')
+            return []
+        return sorted(self.peak_types)
 
     @staticmethod
     def validate_component_limit(name, limit):
@@ -536,16 +827,20 @@ class ThermalApp(QMainWindow):
 
     def manage_component_types(self):
         try:
-            original = self.read_component_limits()
+            original, original_peaks = self.read_component_library()
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, '元器件类型库读取失败', str(error))
             return
         dialog = QDialog(self)
         dialog.setWindowTitle('管理元器件类型')
-        dialog.resize(430, 340)
+        dialog.resize(560, 445 + 10 * max(0, self.ui_font_size - DEFAULT_UI_FONT_SIZE))
         layout = QVBoxLayout(dialog)
-        table = QTableWidget(0, 2)
-        table.setHorizontalHeaderLabels(['元器件类型', '温度上限 (℃)'])
+        hint = QLabel('每列按勾选的类型分别标绿最高温，超限始终标红。')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        table = QTableWidget(0, 3)
+        self.style_table(table)
+        table.setHorizontalHeaderLabels(['元器件类型', '温度上限 (℃)', '最高温标绿'])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         layout.addWidget(table)
 
@@ -554,15 +849,27 @@ class ThermalApp(QMainWindow):
             table.insertRow(row)
             table.setItem(row, 0, QTableWidgetItem(name))
             table.setItem(row, 1, QTableWidgetItem(limit))
+            peak = QCheckBox()
+            peak.setAccessibleName('最高温标绿')
+            peak.setToolTip('保存后对本机所有工程生效，重新生成工况时刷新总表颜色')
+            peak.setChecked(name in original_peaks)
+            container = QWidget()
+            box = QHBoxLayout(container)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.addWidget(peak, alignment=Qt.AlignCenter)
+            table.setCellWidget(row, 2, container)
             table.setCurrentCell(row, 0)
 
         for name, limit in original.items():
             add_row(name, limit)
         if not original:
             add_row()
+        table.setCurrentCell(0, 0)
+        table.scrollToTop()
 
         def save():
             limits = {}
+            peak_types = set()
             try:
                 for row in range(table.rowCount()):
                     name = table.item(row, 0).text().strip()
@@ -571,19 +878,24 @@ class ThermalApp(QMainWindow):
                     if name in limits:
                         raise ValueError(f'元器件类型“{name}”重复。')
                     limits[name] = limit
+                    if table.cellWidget(row, 2).findChild(QCheckBox).isChecked():
+                        peak_types.add(name)
                 lock = QLockFile(self.type_library_path + '.lock')
                 if not lock.tryLock(0):
                     raise ValueError('类型库正在保存，请稍后重试。')
                 try:
-                    if self.read_component_limits() != original:
+                    if self.read_component_library() != (original, original_peaks):
                         raise ValueError('类型库已被其他窗口更新，请重新打开后编辑。')
-                    write_json_atomic(self.type_library_path, limits)
+                    library = {name: {'limit': limit, 'highlight_peak': True}
+                               if name in peak_types else limit for name, limit in limits.items()}
+                    write_json_atomic(self.type_library_path, library)
                 finally:
                     lock.unlock()
             except (OSError, ValueError) as error:
                 QMessageBox.warning(dialog, '类型库保存失败', str(error))
                 return
             self.component_limits = limits
+            self.peak_types = peak_types
             for row in range(self.table_channels.rowCount()):
                 selected = self.table_channels.cellWidget(row, 3).currentData()
                 self.populate_type_choices(row, selected)
@@ -594,6 +906,7 @@ class ThermalApp(QMainWindow):
         add = QPushButton('新增类型')
         add.clicked.connect(lambda: add_row())
         remove = QPushButton('删除选中行')
+        remove.setObjectName('btn_danger')
         remove.clicked.connect(lambda: table.removeRow(table.currentRow()))
         actions.addWidget(add)
         actions.addWidget(remove)
@@ -602,7 +915,7 @@ class ThermalApp(QMainWindow):
         cancel.clicked.connect(dialog.reject)
         actions.addWidget(cancel)
         confirm = QPushButton('保存')
-        confirm.setStyleSheet('background-color: #0057d2; border-radius: 8px;')
+        confirm.setObjectName('btn_primary')
         confirm.clicked.connect(save)
         actions.addWidget(confirm)
         dialog.exec_()
@@ -787,6 +1100,7 @@ class ThermalApp(QMainWindow):
 
         # 列2：路径
         path_item = QTableWidgetItem(fpath)
+        path_item.setToolTip(fpath)
         path_item.setData(Qt.UserRole, record_id or uuid.uuid4().hex)
         path_item.setFlags(path_item.flags() & ~Qt.ItemIsEditable)
         self.table_fixed_imgs.setItem(r, 2, path_item)
@@ -855,38 +1169,49 @@ class ThermalApp(QMainWindow):
         self.table_conds.setItem(r, 2, item)
 
         # 文件选择器封装
-        def make_path_picker(path, filter_str):
+        def make_path_picker(path, label, filter_str):
             w = QWidget()
             l = QHBoxLayout(w)
-            l.setContentsMargins(0,0,0,0)
+            l.setContentsMargins(3, 2, 3, 2)
+            l.setSpacing(3)
             txt = QLineEdit(path)
-            btn = QPushButton("...")
+            txt.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            txt.setAccessibleName(label)
+            txt.setToolTip(path)
+            txt.setCursorPosition(0)
+            txt.textChanged.connect(txt.setToolTip)
+            btn = QPushButton("…")
+            btn.setObjectName("cell_button")
+            btn.setToolTip(f"选择{label}")
+            btn.setAccessibleName(btn.toolTip())
             btn.clicked.connect(lambda _, t=txt: self.pick_file(t, filter_str))
-            l.addWidget(txt)
+            l.addWidget(txt, 1)
             l.addWidget(btn)
             return w
 
-        # 列3：CSV 路径
-        self.table_conds.setCellWidget(r, 3, make_path_picker(csv_path, "CSV (*.csv)"))
+        # 列3：测温文件路径
+        self.table_conds.setCellWidget(r, 3, make_path_picker(csv_path, "测温文件", "测温文件 (*.csv *.xlsx *.xls)"))
         # 列4：Power-Z 截图
-        self.table_conds.setCellWidget(r, 4, make_path_picker(pz_path, "Image (*.png *.jpg *.bmp)"))
+        self.table_conds.setCellWidget(
+            r, 4, make_path_picker(pz_path, "Power-Z 截图", "Image (*.png *.jpg *.bmp)")
+        )
 
         db_widget = QWidget()
         db_layout = QHBoxLayout(db_widget)
-        db_layout.setContentsMargins(0, 0, 0, 0)
-        db_layout.setSpacing(2)
+        db_layout.setContentsMargins(3, 2, 3, 2)
+        db_layout.setSpacing(3)
         filename = QLineEdit()
         filename.setReadOnly(True)
         filename.setPlaceholderText('选择 DB')
-        filename.setMinimumWidth(0)
+        filename.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        filename.setAccessibleName('Power-Z DB')
         db_layout.addWidget(filename, 1)
         for label, hint, action in [('…', '选择 Power-Z DB', self.pick_condition_db),
                                     ('×', '清除 Power-Z DB', self.clear_condition_db)]:
             button = QPushButton(label)
             button.setToolTip(hint)
             button.setAccessibleName(hint)
-            button.setFixedWidth(24)
-            button.setStyleSheet('padding: 3px')
+            button.setObjectName('cell_button')
             button.clicked.connect(lambda _, entry=item, callback=action: callback(entry))
             db_layout.addWidget(button)
         self.table_conds.setCellWidget(r, 5, db_widget)
@@ -986,8 +1311,36 @@ class ThermalApp(QMainWindow):
     def delete_condition(self, condition_id):
         self.delete_conditions([condition_id])
 
+    def selected_condition_rows(self):
+        return sorted({index.row() for index in self.table_conds.selectedIndexes()})
+
+    def update_condition_move_buttons(self):
+        rows = self.selected_condition_rows()
+        self.btn_cond_up.setEnabled(bool(rows) and rows[0] > 0)
+        self.btn_cond_down.setEnabled(bool(rows) and rows[-1] < self.table_conds.rowCount() - 1)
+
+    def move_selected_conditions(self, step):
+        table = self.table_conds
+        rows = self.selected_condition_rows()
+        if (self._operation_running() or not rows or step not in (-1, 1)
+                or rows[0] + step < 0 or rows[-1] + step >= table.rowCount()):
+            return
+        current = table.currentRow() if table.currentRow() in rows else rows[0]
+        conditions = self.collect_conditions()
+        # 从移动方向一端开始交换，连续选中的行不会互换位置。
+        for row in (rows if step < 0 else reversed(rows)):
+            target = row + step
+            conditions[row], conditions[target] = conditions[target], conditions[row]
+
+        self.set_condition_rows(conditions)
+        table.setCurrentCell(current + step, 1, QItemSelectionModel.NoUpdate)
+        for row in rows:
+            table.selectionModel().select(table.model().index(row + step, 1),
+                                          QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        table.scrollToItem(table.item(current + step, 2))
+
     def delete_selected_conditions(self):
-        rows = sorted({index.row() for index in self.table_conds.selectedIndexes()})
+        rows = self.selected_condition_rows()
         ids = [self.table_conds.item(row, 2).data(Qt.UserRole) for row in rows]
         if not ids:
             QMessageBox.information(self, '未选择工况', '请先按 Ctrl 或 Shift 选择要删除的工况行。')
@@ -1010,7 +1363,7 @@ class ThermalApp(QMainWindow):
             self, '确认删除工况',
             f"确定删除选中的 {len(conditions)} 个工况【{names}】吗？\n\n"
             '将同时删除对应附表和总表数据，剩余工况向左排列。\n'
-            '工程报告、其他工况及原始 CSV/图片文件会保留。',
+            '工程报告、其他工况及原始测温文件和图片会保留。',
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
             return
@@ -1018,7 +1371,7 @@ class ThermalApp(QMainWindow):
         self.centralWidget().setEnabled(False)
         self.log(f"正在删除工况：{names}")
         self.delete_worker = DeleteConditionThread(
-            self.current_project_excel, conditions, config, config_path)
+            self.current_project_excel, conditions, config, config_path, self.report_peak_types())
         self.delete_worker.log_updated.connect(self.log)
         self.delete_worker.succeeded.connect(self.on_condition_deleted)
         self.delete_worker.failed.connect(self.on_condition_delete_error)
@@ -1027,7 +1380,7 @@ class ThermalApp(QMainWindow):
     def on_condition_deleted(self):
         self.centralWidget().setEnabled(True)
         self.on_project_changed()
-        self.log('工况已删除，报告已保存；新增工况生成时会接在剩余工况之后。')
+        self.log('工况已删除，报告已保存。下次生成报告时将按工况列表顺序排列。')
 
     def on_condition_delete_error(self, message):
         self.centralWidget().setEnabled(True)
@@ -1057,7 +1410,8 @@ class ThermalApp(QMainWindow):
         proj_name = self.cbo_projects.currentText()
         if not proj_name: return
 
-        cfg = {"project_excel": self.current_project_excel, "channels": [], "fixed_images": [], "conditions": [],
+        cfg = {"project_excel": self.current_project_excel, "channels": [], "fixed_images": [],
+               "conditions": self.collect_conditions(),
                'deleted_image_ids': self.pending_image_deletions,
                'deleted_image_records': self.deleted_image_records}
 
@@ -1075,7 +1429,10 @@ class ThermalApp(QMainWindow):
                 cfg["fixed_images"].append({"id": item.data(Qt.UserRole), "path": path,
                                             "enabled": checked, "status": status})
 
-        # 保存工况列表（启用 + 状态 + 名称 + CSV + PowerZ）
+        return cfg
+
+    def collect_conditions(self):
+        conditions = []
         for r in range(self.table_conds.rowCount()):
             chk_w = self.table_conds.cellWidget(r, 0)
             enabled = chk_w.findChild(QCheckBox).isChecked() if chk_w else True
@@ -1086,7 +1443,7 @@ class ThermalApp(QMainWindow):
             csv_path = w_csv.findChild(QLineEdit).text() if w_csv else ""
             w_pz = self.table_conds.cellWidget(r, 4)
             pz_path = w_pz.findChild(QLineEdit).text() if w_pz else ""
-            cfg["conditions"].append({
+            conditions.append({
                 "id": self.table_conds.item(r, 2).data(Qt.UserRole),
                 "name": cname,
                 "csv": csv_path,
@@ -1096,7 +1453,7 @@ class ThermalApp(QMainWindow):
                 "phases": self.table_conds.item(r, 2).data(Qt.UserRole + 1) or {}
             })
 
-        return cfg
+        return conditions
 
     def save_project_config(self):
         cfg = self.collect_project_config()
@@ -1126,17 +1483,17 @@ class ThermalApp(QMainWindow):
             QMessageBox.warning(self, "错误", "工程Excel不存在，请先新建！")
             return
 
-        # 1. 检查已插入工况并弹出二次确认防覆盖
+        # 只对本次会写入测温数据的工况提示覆盖并校验通道。
+        cond_configs = []
+        self.active_generating_cond_rows = []
         already_inserted_names = []
-        for r in range(self.table_conds.rowCount()):
-            chk_w = self.table_conds.cellWidget(r, 0)
-            enabled = chk_w.findChild(QCheckBox).isChecked() if chk_w else False
-            if enabled:
-                st_item = self.table_conds.item(r, 1)
-                st_text = st_item.text() if st_item else ""
-                if st_text == "已插入":
-                    cname = self.table_conds.item(r, 2).text() if self.table_conds.item(r, 2) else f"第{r+1}行"
-                    already_inserted_names.append(cname)
+        for row, cond in enumerate(self.collect_conditions()):
+            if not cond['enabled'] or not cond['csv']:
+                continue
+            cond_configs.append(cond)
+            self.active_generating_cond_rows.append(row)
+            if cond['status'] == '已插入':
+                already_inserted_names.append(cond['name'])
 
         if already_inserted_names:
             reply = QMessageBox.question(
@@ -1153,44 +1510,21 @@ class ThermalApp(QMainWindow):
         if project_config is None:
             return
 
-        # 2. 收集通道配置
         channels_config = []
-        for channel in project_config['channels']:
-            if channel['enabled']:
+        if cond_configs:
+            for channel in project_config['channels']:
+                if not channel['enabled']:
+                    continue
                 name = channel['custom_name'].strip()
                 if not name:
                     QMessageBox.warning(self, "警告", f"勾选的通道 '{channel['hardware_name']}' 没有填写自定义命名！")
                     return
                 channels_config.append(dict(channel, custom_name=name))
 
-        if not channels_config:
-            QMessageBox.warning(self, "错误", "至少需要勾选并配置一个硬件通道！")
-            return
+            if not channels_config:
+                QMessageBox.warning(self, "错误", "至少需要勾选并配置一个硬件通道！")
+                return
 
-        # 3. 收集本次勾选的工况
-        cond_configs = []
-        self.active_generating_cond_rows = []
-        for r in range(self.table_conds.rowCount()):
-            chk_w = self.table_conds.cellWidget(r, 0)
-            enabled = chk_w.findChild(QCheckBox).isChecked() if chk_w else False
-            if not enabled:
-                continue
-            cname = self.table_conds.item(r, 2).text() if self.table_conds.item(r, 2) else ""
-            w_csv = self.table_conds.cellWidget(r, 3)
-            csv_path = w_csv.findChild(QLineEdit).text() if w_csv else ""
-            w_pz = self.table_conds.cellWidget(r, 4)
-            pz_path = w_pz.findChild(QLineEdit).text() if w_pz else ""
-            if not csv_path:
-                continue
-            cond_configs.append({"id": self.table_conds.item(r, 2).data(Qt.UserRole),
-                                 "name": cname, "csv": csv_path, "powerz": pz_path})
-            self.active_generating_cond_rows.append(r)
-
-        if not cond_configs:
-            QMessageBox.warning(self, "错误", "至少需要勾选一个配有 CSV 的工况！")
-            return
-
-        # 4. 收集本次勾选要插入的固定图片
         fixed_images = []
         self.active_generating_img_rows = []
         for r in range(self.table_fixed_imgs.rowCount()):
@@ -1202,12 +1536,17 @@ class ThermalApp(QMainWindow):
                     fixed_images.append({'id': item.data(Qt.UserRole), 'path': item.text()})
                     self.active_generating_img_rows.append(r)
 
+        if not cond_configs and not fixed_images:
+            QMessageBox.warning(self, "错误", "请勾选公共图片或配有测温文件的工况！")
+            return
+
         self.centralWidget().setEnabled(False)
         self.btn_run.setEnabled(False)
         self.progress_bar.setValue(0)
 
         self.worker = WorkerThread(self.current_project_excel, cond_configs, fixed_images,
                                    channels_config, dict(project_config, simplified_report=True,
+                                                         peak_types=self.report_peak_types() if cond_configs else [],
                                                          source_config_dir=self.cfg_dir))
         self.worker.progress_updated.connect(self.progress_bar.setValue)
         self.worker.log_updated.connect(self.log)
@@ -1262,105 +1601,14 @@ class ThermalApp(QMainWindow):
         self.log(f"执行失败: {err_msg}")
         QMessageBox.critical(self, "生成失败", err_msg)
 
-def authorize(activation):
-    message = ''
-    try:
-        activation.load()
-        if activation.card:
-            return activation.accept(activation.card, date.today())
-    except ValueError as error:
-        message = str(error)
-    except OSError:
-        message = '无法读写本机授权记录，请检查当前用户目录的权限。'
-
-    dialog = QDialog()
-    dialog.setWindowTitle('温升报告生成器 · 卡密激活')
-    dialog.setMinimumWidth(430)
-    layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(20, 20, 20, 20)
-    layout.addWidget(QLabel('将本机机器码发给签发人，获取两个月卡密。'))
-    row = QHBoxLayout()
-    machine = QLineEdit(activation.machine)
-    machine.setReadOnly(True)
-    machine.setAccessibleName('本机机器码')
-    copy = QPushButton('复制机器码')
-    copy.clicked.connect(lambda: QApplication.clipboard().setText(activation.machine))
-    row.addWidget(machine)
-    row.addWidget(copy)
-    layout.addLayout(row)
-    entry = QLineEdit()
-    entry.setPlaceholderText('粘贴本机卡密')
-    entry.setAccessibleName('卡密')
-    layout.addWidget(entry)
-    status = QLabel(message)
-    status.setStyleSheet('color: #a12b20')
-    layout.addWidget(status)
-    buttons = QHBoxLayout()
-    buttons.addStretch()
-    cancel = QPushButton('退出')
-    cancel.clicked.connect(dialog.reject)
-    enter = QPushButton('激活并进入')
-    enter.setStyleSheet('background: #0057d2; color: white; padding: 6px 14px')
-    enter.setDefault(True)
-    buttons.addWidget(cancel)
-    buttons.addWidget(enter)
-    layout.addLayout(buttons)
-    expiry = None
-
-    def submit():
-        nonlocal expiry
-        try:
-            expiry = activation.accept(entry.text(), date.today())
-        except ValueError as error:
-            status.setText(str(error))
-        except OSError:
-            status.setText('无法保存卡密，请检查当前用户目录的权限后重试。')
-        else:
-            dialog.accept()
-
-    enter.clicked.connect(submit)
-    entry.setFocus()
-    return expiry if dialog.exec_() == QDialog.Accepted else None
-
-
 def main():
     configure_qt_plugins()
     app = QApplication(sys.argv)
-    try:
-        activation = Activation.current_user()
-    except (OSError, ValueError, KeyError):
-        QMessageBox.critical(None, '授权失败', '无法读取本机授权信息，请检查 Windows 用户环境。')
-        return 1
-    expiry = authorize(activation)
-    if expiry is None:
-        return 0
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--dev', action='store_true')
     parser.add_argument('--data-dir')
     options, _ = parser.parse_known_args()
     window = ThermalApp(development=options.dev, data_dir=options.data_dir)
-    title = window.windowTitle()
-
-    def show_expiry(end):
-        window.setWindowTitle(f'{title}  ·  可用至 {end - timedelta(days=1)}')
-
-    show_expiry(expiry)
-    timer = QTimer(window)
-
-    def check_date():
-        if date.today() == activation.last_seen or window._operation_running():
-            return
-        timer.stop()
-        end = authorize(activation)
-        if end is None:
-            window.close()
-        else:
-            show_expiry(end)
-            timer.start()
-
-    timer.setInterval(1000)
-    timer.timeout.connect(check_date)
-    timer.start()
     window.show()
     return app.exec_()
 
